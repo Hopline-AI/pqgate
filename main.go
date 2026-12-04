@@ -3,155 +3,234 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
+	"crypto/fips140"
 	"errors"
 	"flag"
 	"fmt"
-	"log/slog"
-	"net"
-	"net/url"
 	"os"
 	"os/signal"
-	"slices"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"syscall"
 	"time"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
+
+const usage = `pqgate adds post-quantum TLS to software that cannot be upgraded.
+
+Usage:
+  pqgate run -config FILE              run from a configuration file
+  pqgate run -listen ADDR -to URL ...  run one listener from flags (see pqgate run -h)
+  pqgate check -config FILE            validate a configuration and its certificates
+  pqgate report [-format text|json|html] [FILE ...]
+                                       summarise logs: post-quantum share, who would break under require
+  pqgate service install -config FILE  install as a Windows service
+  pqgate service uninstall             remove the Windows service
+  pqgate version
+`
 
 func main() {
-	var o options
-	flag.StringVar(&o.listen, "listen", "", "address to accept connections on, e.g. :443")
-	flag.StringVar(&o.cert, "cert", "", "certificate chain (PEM) for the listener; without it the listener takes plain TCP")
-	flag.StringVar(&o.key, "key", "", "private key (PEM) for -cert")
-	flag.StringVar(&o.clientCA, "client-ca", "", "require client certificates signed by this CA (PEM)")
-	flag.StringVar(&o.to, "to", "", "backend: http://, https://, tcp:// or tls://host:port")
-	flag.StringVar(&o.toCA, "to-ca", "", "CA (PEM) for the backend's certificate (default: system roots)")
-	flag.StringVar(&o.toName, "to-name", "", "name to verify in the backend's certificate (default: the -to host)")
-	flag.StringVar(&o.toCert, "to-cert", "", "client certificate (PEM) to present to the backend")
-	flag.StringVar(&o.toKey, "to-key", "", "private key (PEM) for -to-cert")
-	flag.StringVar(&o.policy, "policy", "prefer", "prefer: post-quantum first, classical ECDHE allowed and logged\nrequire: post-quantum key exchange and TLS 1.3 only")
-	drain := flag.Duration("drain", 30*time.Second, "how long to wait for open connections on shutdown")
-	showVersion := flag.Bool("version", false, "print the version and exit")
-	flag.Usage = func() {
-		fmt.Fprintf(flag.CommandLine.Output(), "usage: pqgate -listen addr -to url [flags]\n\n")
-		flag.PrintDefaults()
+	args := os.Args[1:]
+	cmd := "run"
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		cmd, args = args[0], args[1:]
 	}
-	flag.Parse()
-	if *showVersion {
-		fmt.Println("pqgate", version)
-		return
-	}
-
-	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
-	g, err := setup(log, o)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "pqgate:", err)
+	switch cmd {
+	case "run":
+		os.Exit(cmdRun(args))
+	case "check":
+		os.Exit(cmdCheck(args))
+	case "report":
+		os.Exit(runReport(args, os.Stdin, os.Stdout, os.Stderr))
+	case "service":
+		os.Exit(cmdService(args))
+	case "version":
+		fmt.Println(versionLine())
+	case "help":
+		fmt.Print(usage)
+	default:
+		fmt.Fprintf(os.Stderr, "pqgate: unknown command %q\n\n%s", cmd, usage)
 		os.Exit(2)
 	}
-	ln, err := net.Listen("tcp", o.listen)
+}
+
+func versionLine() string {
+	return fmt.Sprintf("pqgate %s %s fips140=%v", version, runtime.Version(), fips140.Enabled())
+}
+
+// configFlags registers -config and the one-listener flags, and returns a loader for whichever was given.
+func configFlags(fs *flag.FlagSet) func() (string, func() (*config, error), error) {
+	path := fs.String("config", "", "configuration file (YAML)")
+	listen := fs.String("listen", "", "address to accept connections on, e.g. :443")
+	cert := fs.String("cert", "", "certificate chain (PEM) for the listener; without it the listener takes plain TCP")
+	key := fs.String("key", "", "private key (PEM) for -cert")
+	clientCA := fs.String("client-ca", "", "require client certificates signed by this CA (PEM)")
+	to := fs.String("to", "", "backend: http://, https://, tcp:// or tls://host:port")
+	toCA := fs.String("to-ca", "", "CA (PEM) for the backend's certificate (default: system roots)")
+	toName := fs.String("to-name", "", "name to verify in the backend's certificate (default: the -to host)")
+	toCert := fs.String("to-cert", "", "client certificate (PEM) to present to the backend")
+	toKey := fs.String("to-key", "", "private key (PEM) for -to-cert")
+	pol := fs.String("policy", "prefer", "prefer: post-quantum first, classical ECDHE allowed and logged\nrequire: post-quantum key exchange and TLS 1.3 only")
+	return func() (string, func() (*config, error), error) {
+		if *path != "" {
+			if *listen != "" || *to != "" {
+				return "", nil, errors.New("give -config or -listen/-to, not both")
+			}
+			abs, err := filepath.Abs(*path)
+			if err != nil {
+				return "", nil, err
+			}
+			return abs, func() (*config, error) { return loadConfig(abs) }, nil
+		}
+		load := func() (*config, error) {
+			return quickConfig(*listen, *cert, *key, *clientCA, *to, *toCA, *toName, *toCert, *toKey, *pol)
+		}
+		_, err := load()
+		return "", load, err
+	}
+}
+
+func cmdRun(args []string) int {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	parse := configFlags(fs)
+	showVersion := fs.Bool("version", false, "print the version and exit")
+	fs.Parse(args)
+	if *showVersion {
+		fmt.Println(versionLine())
+		return 0
+	}
+	path, load, err := parse()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "pqgate:", err)
-		os.Exit(1)
+		return 2
 	}
-	log.Info("listening", "version", version, "addr", ln.Addr().String(), "to", g.to.String(), "policy", o.policy,
-		"tls_in", g.in != nil, "tls_out", g.out != nil)
-
+	if isService() {
+		if err := runService(path); err != nil {
+			fmt.Fprintln(os.Stderr, "pqgate:", err)
+			return 1
+		}
+		return 0
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go func() { <-ctx.Done(); ln.Close() }()
-	if err := g.serve(ln); err != nil {
+	reload := make(chan struct{}, 1)
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	go func() {
+		for range hup {
+			select {
+			case reload <- struct{}{}:
+			default:
+			}
+		}
+	}()
+	if err := serve(ctx, load, reload); err != nil {
 		fmt.Fprintln(os.Stderr, "pqgate:", err)
-		os.Exit(1)
+		return 1
 	}
-	log.Info("shutting down", "drain", drain.String())
-	dctx, cancel := context.WithTimeout(context.Background(), *drain)
-	defer cancel()
-	g.shutdown(dctx)
+	return 0
 }
 
-type options struct {
-	listen, cert, key, clientCA, to, toCA, toName, toCert, toKey, policy string
+// run serves a configuration file until ctx is done; the Windows service calls it.
+func run(ctx context.Context, configPath string, reload <-chan struct{}) error {
+	return serve(ctx, func() (*config, error) { return loadConfig(configPath) }, reload)
 }
 
-func setup(log *slog.Logger, o options) (*gate, error) {
-	p, ok := policies[o.policy]
-	if !ok {
-		return nil, fmt.Errorf("unknown -policy %q: use prefer or require", o.policy)
-	}
-	if o.listen == "" || o.to == "" {
-		return nil, errors.New("-listen and -to are required")
-	}
-	u, err := url.Parse(o.to)
-	if err != nil || u.Host == "" || !slices.Contains([]string{"http", "https", "tcp", "tls"}, u.Scheme) {
-		return nil, fmt.Errorf("-to %q: want http://, https://, tcp:// or tls://host:port", o.to)
-	}
-	if (u.Scheme == "tcp" || u.Scheme == "tls") && u.Port() == "" {
-		return nil, fmt.Errorf("-to %q: give a port", o.to)
-	}
-	if (o.cert == "") != (o.key == "") || (o.toCert == "") != (o.toKey == "") {
-		return nil, errors.New("give -cert with -key, and -to-cert with -to-key")
-	}
-	if o.clientCA != "" && o.cert == "" {
-		return nil, errors.New("-client-ca needs -cert and -key")
-	}
-	plainOut := u.Scheme == "http" || u.Scheme == "tcp"
-	if plainOut && (o.toCA != "" || o.toName != "" || o.toCert != "") {
-		return nil, errors.New("-to-ca, -to-name and -to-cert need an https:// or tls:// backend")
-	}
-	if o.cert == "" && plainOut {
-		return nil, errors.New("nothing to protect: give -cert and -key, or an https:// or tls:// backend")
-	}
-
-	g := &gate{to: u, log: log}
-	if o.cert != "" {
-		f := &certFile{cert: o.cert, key: o.key, log: log}
-		if _, err := f.get(); err != nil {
-			return nil, err
-		}
-		g.in = p.config()
-		g.in.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return f.get() }
-		if u.Scheme == "http" || u.Scheme == "https" {
-			g.in.NextProtos = []string{"h2", "http/1.1"}
-		}
-		if o.clientCA != "" {
-			if g.in.ClientCAs, err = loadPool(o.clientCA); err != nil {
-				return nil, err
-			}
-			g.in.ClientAuth = tls.RequireAndVerifyClientCert
-		}
-	}
-	if !plainOut {
-		g.out = p.config()
-		g.out.ServerName = u.Hostname()
-		if o.toName != "" {
-			g.out.ServerName = o.toName
-		}
-		if o.toCA != "" {
-			if g.out.RootCAs, err = loadPool(o.toCA); err != nil {
-				return nil, err
-			}
-		}
-		if o.toCert != "" {
-			f := &certFile{cert: o.toCert, key: o.toKey, log: log}
-			if _, err := f.get(); err != nil {
-				return nil, err
-			}
-			g.out.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return f.get() }
-		}
-	}
-	return g, nil
-}
-
-func loadPool(path string) (*x509.CertPool, error) {
-	pem, err := os.ReadFile(path)
+func serve(ctx context.Context, load func() (*config, error), reload <-chan struct{}) error {
+	cfg, err := load()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(pem) {
-		return nil, fmt.Errorf("%s: no PEM certificates", path)
+	log, closer, err := newLogger(cfg.Log)
+	if err != nil {
+		return err
 	}
-	return pool, nil
+	defer closer.Close()
+	log.Info("starting", "version", version)
+	return newServer(log, load).run(ctx, cfg, reload)
+}
+
+func cmdCheck(args []string) int {
+	fs := flag.NewFlagSet("check", flag.ExitOnError)
+	parse := configFlags(fs)
+	fs.Parse(args)
+	_, load, err := parse()
+	if err == nil {
+		err = check(load)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "pqgate:", err)
+		return 1
+	}
+	return 0
+}
+
+// check loads the configuration and every file it names, without binding any port, and prints a summary.
+func check(load func() (*config, error)) error {
+	cfg, err := load()
+	if err != nil {
+		return err
+	}
+	s := newServer(discardLogger(), load)
+	for _, lc := range cfg.Listeners {
+		l, err := s.buildListener(lc)
+		if err != nil {
+			return fmt.Errorf("listener %s: %w", lc.Name, err)
+		}
+		mode := "plain"
+		if l.in != nil {
+			mode = "tls"
+		}
+		fmt.Printf("%s  %s  %s  policy %s\n", lc.Name, lc.Listen, mode, lc.Policy)
+		for _, f := range l.certs {
+			c, _ := f.peek()
+			warn := ""
+			if time.Until(c.Leaf.NotAfter) < 30*24*time.Hour {
+				warn = "  EXPIRES SOON"
+			}
+			fmt.Printf("  certificate %s  %s  expires %s%s\n", f.paths[0], c.Leaf.Subject, c.Leaf.NotAfter.Format(time.DateOnly), warn)
+		}
+		for _, rc := range lc.Routes {
+			sni := "default"
+			if len(rc.SNI) > 0 {
+				sni = strings.Join(rc.SNI, ",")
+			}
+			fmt.Printf("  route %s -> %s\n", sni, strings.Join(rc.To, ", "))
+		}
+	}
+	fmt.Println("configuration OK")
+	return nil
+}
+
+func cmdService(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, "usage: pqgate service install -config FILE | pqgate service uninstall\n")
+		return 2
+	}
+	var err error
+	switch args[0] {
+	case "install":
+		fs := flag.NewFlagSet("service install", flag.ExitOnError)
+		path := fs.String("config", "", "configuration file (YAML)")
+		fs.Parse(args[1:])
+		var abs string
+		if *path == "" {
+			err = errors.New("give -config")
+		} else if abs, err = filepath.Abs(*path); err == nil {
+			if err = check(func() (*config, error) { return loadConfig(abs) }); err == nil {
+				err = installService(abs)
+			}
+		}
+	case "uninstall":
+		err = uninstallService()
+	default:
+		err = fmt.Errorf("unknown service command %q", args[0])
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "pqgate:", err)
+		return 1
+	}
+	return 0
 }

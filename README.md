@@ -85,3 +85,7 @@ go test -race ./...
 ```
 
 Building needs Go 1.27 or later. The only dependencies are `go.yaml.in/yaml/v3` and, for the Windows service, `golang.org/x/sys`.
+
+## Licence
+
+[Apache-2.0](LICENSE). pqgate is built by Hopline; for help with a migration, write to contact@hopline.co.

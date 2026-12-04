@@ -1,0 +1,41 @@
+groups:
+  - name: pqgate
+    rules:
+      - alert: PqgateCertificateExpiring
+        expr: pqgate_certificate_expiry_timestamp_seconds - time() < 14 * 86400
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.file }} on listener {{ $labels.listener }} expires in under 14 days"
+
+      - alert: PqgateClientCRLStale
+        expr: pqgate_client_crl_next_update_timestamp_seconds < time()
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: "The client CRL on listener {{ $labels.listener }} is past its next update"
+
+      # A failed backend is skipped for 10 seconds and then tried again, so a dead one keeps adding errors.
+      - alert: PqgateBackendFailing
+        expr: sum by (listener, backend) (increase(pqgate_backend_errors_total[10m])) >= 3
+        labels: {severity: critical}
+        annotations:
+          summary: "Backend {{ $labels.backend }} of listener {{ $labels.listener }} keeps failing"
+
+      - alert: PqgateConnectionLimit
+        expr: increase(pqgate_connections_rejected_total{reason="limit"}[5m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "Listener {{ $labels.listener }} is refusing connections at max_connections"
+
+      - alert: PqgateReloadFailed
+        expr: increase(pqgate_config_reloads_total{result="failure"}[15m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "A configuration reload failed; the previous configuration is still running"
+
+      # Set the listener names that are meant to be post-quantum only.
+      - alert: PqgateClassicalHandshakes
+        expr: sum by (listener) (increase(pqgate_handshakes_total{pq="false", listener=~"ldaps|partner-api"}[1h])) > 0
+        labels: {severity: info}
+        annotations:
+          summary: "Classical key exchange on listener {{ $labels.listener }}; run pqgate report to see who"

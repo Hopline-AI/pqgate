@@ -9,6 +9,7 @@ priority: optional
 maintainer: Hopline <contact@hopline.co>
 vendor: Hopline
 homepage: https://github.com/Hopline-AI/pqgate
+license: Apache-2.0
 description: |
   Post-quantum TLS gateway
   pqgate adds post-quantum TLS to software that can't be upgraded. It runs in
@@ -21,6 +22,10 @@ contents:
     expand: true
     file_info:
       mode: 0755
+  - src: LICENSE
+    dst: /usr/share/doc/pqgate/LICENSE
+    file_info:
+      mode: 0644
   - src: packaging/pqgate.service
     dst: /usr/lib/systemd/system/pqgate.service
     file_info:

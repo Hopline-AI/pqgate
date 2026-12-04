@@ -45,7 +45,7 @@ jobs:
           user=$(getent passwd pqgate) || fail "no pqgate user"
           [[ $user == *:/usr/sbin/nologin ]] || fail "the pqgate user has a login shell: $user"
           while read -r path want; do
-            got=$(stat -c '%U:%G %a' "$path") || fail "$path is missing"
+            got=$(sudo stat -c '%U:%G %a' "$path") || fail "$path is missing"
             [ "$got" = "$want" ] || fail "$path is $got, want $want"
           done <<'EOF'
           /usr/bin/pqgate                        root:root 755
@@ -176,7 +176,7 @@ jobs:
           sudo apt-get purge -y pqgate
           ! dpkg -s pqgate > /dev/null 2>&1 || fail "pqgate is still installed"
           for f in /usr/bin/pqgate /usr/lib/systemd/system/pqgate.service /etc/pqgate/pqgate.yaml /var/log/pqgate; do
-            [ ! -e "$f" ] || fail "$f is still there after purge"
+            sudo test ! -e "$f" || fail "$f is still there after purge"
           done
           ! systemctl cat pqgate.service > /dev/null 2>&1 || fail "systemd still knows pqgate.service"
 
@@ -292,6 +292,7 @@ jobs:
             if ($LASTEXITCODE -or "$body".Trim() -ne 'pqgate-e2e') { throw "got '$body' through pqgate on :$port (curl exit $LASTEXITCODE)" }
           }
 
+          Wait-Port 8080 # the backend started in the previous step
           Start-Service pqgate
           Wait-Port 8443
           Assert-Serves 8443

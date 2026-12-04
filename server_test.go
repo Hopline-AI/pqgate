@@ -651,7 +651,7 @@ listeners:
 		`pqgate_http_requests_total{listener="web",code="200"} 1` + "\n",
 		`pqgate_http_request_duration_seconds_bucket{listener="web",le="+Inf"} 1` + "\n",
 		`pqgate_connections_total{listener="raw"} 1` + "\n",
-		`pqgate_certificate_expiry_timestamp_seconds{listener="web",file="` + cert + `"}`,
+		`pqgate_certificate_expiry_timestamp_seconds{listener="web",file="` + strings.ReplaceAll(cert, `\`, `\\`) + `"}`,
 		`pqgate_received_bytes_total{listener="raw"}`,
 	} {
 		if !strings.Contains(m, want) {

@@ -24,7 +24,7 @@ GitHub Actions builds every file from the tagged commit. Check a download agains
 sha256sum -c SHA256SUMS --ignore-missing
 ```
 
-Releases built while the repository is public also carry signed build provenance (GitHub artifact attestations). They prove a file came from this repository's release workflow and was not changed after. GitHub creates attestations for private repositories only on Enterprise Cloud.
+From v0.2.1, release files and the container image also carry signed build provenance (GitHub artifact attestations). It proves a file came from this repository's release workflow and was not changed after.
 
 ```
 gh attestation verify pqgate-linux-amd64 --repo Hopline-AI/pqgate

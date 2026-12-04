@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const version = "0.2.0"
+const version = "0.2.1"
 
 const usage = `pqgate adds post-quantum TLS to software that cannot be upgraded.
 

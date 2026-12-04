@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- **Licence:** pqgate is open source under Apache-2.0. The deb and rpm packages carry the licence.
+- **Provenance:** release files and the container image carry signed build provenance.
+
 ## 0.2.0
 
 - **Configuration:** a YAML configuration file with any number of listeners, validated strictly by `pqgate check`.

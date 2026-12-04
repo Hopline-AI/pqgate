@@ -1,0 +1,7 @@
+.git
+.github
+dist
+packaging
+/pqgate
+/pqgate.exe
+Dockerfile

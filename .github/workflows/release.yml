@@ -1,0 +1,129 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+env:
+  NFPM_VERSION: v2.49.0
+  IMAGE: ghcr.io/hopline-ai/pqgate
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Tag matches the version in main.go
+        run: |
+          want=$(sed -n 's/^const version = "\(.*\)"$/\1/p' main.go)
+          if [ "v$want" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match const version = \"$want\" in main.go"
+            exit 1
+          fi
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: GOOS=windows go vet ./...
+      - run: go test -race -count=1 ./...
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # gh release create
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build binaries
+        run: |
+          mkdir dist
+          while read -r name goos goarch fips; do
+            GOOS=$goos GOARCH=$goarch GOFIPS140=$fips CGO_ENABLED=0 \
+              go build -trimpath -ldflags "-s -w" -o "dist/$name" .
+          done <<'EOF'
+          pqgate-linux-amd64            linux   amd64 off
+          pqgate-linux-arm64            linux   arm64 off
+          pqgate-windows-amd64.exe      windows amd64 off
+          pqgate-windows-arm64.exe      windows arm64 off
+          pqgate-darwin-amd64           darwin  amd64 off
+          pqgate-darwin-arm64           darwin  arm64 off
+          pqgate-fips-linux-amd64       linux   amd64 v1.0.0
+          pqgate-fips-linux-arm64       linux   arm64 v1.0.0
+          pqgate-fips-windows-amd64.exe windows amd64 v1.0.0
+          EOF
+          for f in dist/pqgate-fips-*; do
+            info=$(go version -m "$f")
+            grep -q 'DefaultGODEBUG=.*fips140=on' <<< "$info" ||
+              { echo "::error::$f was not built in FIPS 140-3 mode"; exit 1; }
+          done
+      - name: Build deb and rpm
+        run: |
+          GOBIN=$RUNNER_TEMP/bin go install "github.com/goreleaser/nfpm/v2/cmd/nfpm@$NFPM_VERSION"
+          for arch in amd64 arm64; do
+            for packager in deb rpm; do
+              VERSION=${GITHUB_REF_NAME#v} ARCH=$arch "$RUNNER_TEMP/bin/nfpm" pkg \
+                --config packaging/nfpm.yaml --packager "$packager" --target dist/
+            done
+          done
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      # Attestations need a public repo on the Free plan.
+      - uses: actions/attest-build-provenance@v4
+        if: ${{ !github.event.repository.private }}
+        with:
+          subject-path: dist/*
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*
+
+  image:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - id: push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.version.outputs.version }}
+            ${{ env.IMAGE }}:latest
+      # Attestations need a public repo on the Free plan.
+      - uses: actions/attest-build-provenance@v4
+        if: ${{ !github.event.repository.private }}
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true

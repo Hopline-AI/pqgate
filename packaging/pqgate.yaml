@@ -1,0 +1,36 @@
+# pqgate configuration. pqgate will not start until at least one listener is set.
+#
+# Check a change:  pqgate check -config /etc/pqgate/pqgate.yaml
+# Apply it:        systemctl reload pqgate
+#
+# pqgate runs as user pqgate, so it must be able to read the certificates and keys:
+#   chown root:pqgate /etc/pqgate/*.key && chmod 0640 /etc/pqgate/*.key
+
+# admin:
+#   listen: 127.0.0.1:9090        # /healthz, /readyz, /metrics, POST /reload
+
+# log:
+#   file: /var/log/pqgate/pqgate.log   # default: stderr (the journal); must be under /var/log/pqgate
+#   max_size_mb: 100
+#   max_files: 10
+#   access: false                 # one line per HTTP request
+
+# listeners:
+#   # Inbound: post-quantum TLS in front of a legacy web app.
+#   - name: web
+#     listen: ":443"
+#     policy: prefer              # prefer or require
+#     tls:
+#       certificates:
+#         - cert: /etc/pqgate/web.pem
+#           key: /etc/pqgate/web.key
+#     routes:
+#       - to: ["http://127.0.0.1:8080"]
+#
+#   # Outbound: an old client calls http://127.0.0.1:9000 instead of the partner,
+#   # and pqgate makes the post-quantum TLS connection to the partner.
+#   - name: partner
+#     listen: 127.0.0.1:9000
+#     policy: require
+#     routes:
+#       - to: ["https://api.partner.example"]

@@ -1,0 +1,391 @@
+name: e2e
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+env:
+  NFPM_VERSION: v2.49.0
+
+jobs:
+  linux-packages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Build the binary and the deb
+        run: |
+          version=$(sed -n 's/^const version = "\(.*\)"$/\1/p' main.go)
+          [ -n "$version" ] || { echo '::error::no const version = "..." in main.go'; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          mkdir -p dist
+          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o dist/pqgate-linux-amd64 .
+          GOBIN=$RUNNER_TEMP/bin go install "github.com/goreleaser/nfpm/v2/cmd/nfpm@$NFPM_VERSION"
+          VERSION=$version ARCH=amd64 "$RUNNER_TEMP/bin/nfpm" pkg \
+            --config packaging/nfpm.yaml --packager deb --target dist/
+
+      - name: Install the deb
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          sudo apt-get install -y ./dist/pqgate_*_amd64.deb
+          [[ "$(pqgate version)" == "pqgate $VERSION go"*" fips140=false" ]] || fail "pqgate version printed '$(pqgate version)'"
+          getent group pqgate >/dev/null || fail "no pqgate group"
+          user=$(getent passwd pqgate) || fail "no pqgate user"
+          [[ $user == *:/usr/sbin/nologin ]] || fail "the pqgate user has a login shell: $user"
+          while read -r path want; do
+            got=$(stat -c '%U:%G %a' "$path") || fail "$path is missing"
+            [ "$got" = "$want" ] || fail "$path is $got, want $want"
+          done <<'EOF'
+          /usr/bin/pqgate                        root:root 755
+          /usr/lib/systemd/system/pqgate.service root:root 644
+          /etc/pqgate                            root:pqgate 750
+          /etc/pqgate/pqgate.yaml                root:pqgate 640
+          /var/log/pqgate                        pqgate:pqgate 750
+          EOF
+          [ "$(systemctl is-enabled pqgate || true)" = disabled ] || fail "the package enabled pqgate"
+          ! systemctl is-active --quiet pqgate || fail "the package started pqgate"
+          if sudo -u pqgate pqgate check -config /etc/pqgate/pqgate.yaml; then
+            fail "the default config passed check, but it has no listeners"
+          fi
+
+      - name: Configure a listener in front of a legacy app
+        run: |
+          .github/scripts/e2e-certs.sh "$RUNNER_TEMP/certs"
+          sudo install -o root -g pqgate -m 0640 "$RUNNER_TEMP/certs/server.pem" "$RUNNER_TEMP/certs/server.key" /etc/pqgate/
+          mkdir -p "$RUNNER_TEMP/www"
+          echo pqgate-e2e > "$RUNNER_TEMP/www/index.html"
+          nohup python3 -m http.server 8080 --bind 127.0.0.1 --directory "$RUNNER_TEMP/www" > "$RUNNER_TEMP/http.log" 2>&1 &
+          cat > "$RUNNER_TEMP/good.yaml" <<'EOF'
+          admin:
+            listen: 127.0.0.1:9090
+          listeners:
+            - name: web
+              listen: ":443"
+              tls:
+                certificates:
+                  - cert: /etc/pqgate/server.pem
+                    key: /etc/pqgate/server.key
+              routes:
+                - to: ["http://127.0.0.1:8080"]
+          EOF
+          sudo install -o root -g pqgate -m 0640 "$RUNNER_TEMP/good.yaml" /etc/pqgate/pqgate.yaml
+          sudo -u pqgate pqgate check -config /etc/pqgate/pqgate.yaml
+
+      - name: Start pqgate and serve through it
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          sudo systemctl start pqgate
+          for _ in $(seq 30); do
+            curl -fsS -o /dev/null http://127.0.0.1:9090/readyz && break
+            sleep 1
+          done
+          curl -fsS -o /dev/null http://127.0.0.1:9090/readyz || fail "/readyz did not return 200 within 30s"
+          curl -fsS -o /dev/null http://127.0.0.1:9090/healthz || fail "/healthz did not return 200"
+          body=$(curl -fsS --cacert "$RUNNER_TEMP/certs/ca.pem" https://localhost/) || fail "curl through pqgate failed"
+          [ "$body" = pqgate-e2e ] || fail "got '$body' through pqgate, want pqgate-e2e"
+
+      - name: pqready sees post-quantum key exchange and no HIGH findings
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          GOBIN=$RUNNER_TEMP/bin go install github.com/Hopline-AI/pqready@v0.2.1
+          "$RUNNER_TEMP/bin/pqready" -json "$RUNNER_TEMP/scan.json" 127.0.0.1:443
+          r=$(jq -c '.Results[0]' "$RUNNER_TEMP/scan.json")
+          [ "$(jq -r .Err <<< "$r")" = "" ] || fail "pqready could not scan: $(jq -r .Err <<< "$r")"
+          jq -e '.PQGroups | length > 0' <<< "$r" > /dev/null || fail "pqready found no post-quantum key exchange"
+          jq -e '.Group | test("MLKEM")' <<< "$r" > /dev/null ||
+            fail "pqready negotiated $(jq -r .Group <<< "$r"), not a post-quantum group"
+          high=$(jq -c '[.Findings[]? | select(.Severity == "HIGH")]' <<< "$r")
+          [ "$high" = "[]" ] || fail "pqready reported HIGH findings: $high"
+
+      - name: Metrics count post-quantum handshakes
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          metrics=$(curl -fsS http://127.0.0.1:9090/metrics) || fail "GET /metrics failed"
+          grep -qE '^pqgate_handshakes_total\{[^}]*pq="true"[^}]*\} [1-9]' <<< "$metrics" ||
+            { echo "$metrics"; fail 'no pqgate_handshakes_total{pq="true"} above zero in /metrics'; }
+
+      - name: Reload rejects a bad config and applies a good one
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          ca=$RUNNER_TEMP/certs/ca.pem
+          pid=$(systemctl show -p MainPID --value pqgate)
+
+          # Broken: an unknown key, and the listener moved to :4443.
+          { sed 's/":443"/":4443"/' "$RUNNER_TEMP/good.yaml"; echo 'bogus: true'; } |
+            sudo tee /etc/pqgate/pqgate.yaml > /dev/null
+          sudo systemctl reload pqgate
+          sleep 3
+          systemctl is-active --quiet pqgate || fail "pqgate stopped after reloading a bad config"
+          [ "$(systemctl show -p MainPID --value pqgate)" = "$pid" ] || fail "pqgate restarted instead of reloading"
+          [ "$(curl -fsS --cacert "$ca" https://localhost/)" = pqgate-e2e ] || fail ":443 stopped serving after a bad config"
+          ! curl -s -o /dev/null --cacert "$ca" https://localhost:4443/ || fail "pqgate applied the bad config"
+
+          # Fixed, with a second listener on :8443 to show the new config took effect.
+          { cat "$RUNNER_TEMP/good.yaml"; cat <<'EOF'; } | sudo tee /etc/pqgate/pqgate.yaml > /dev/null
+            - name: web2
+              listen: ":8443"
+              tls:
+                certificates:
+                  - cert: /etc/pqgate/server.pem
+                    key: /etc/pqgate/server.key
+              routes:
+                - to: ["http://127.0.0.1:8080"]
+          EOF
+          sudo systemctl reload pqgate
+          for _ in $(seq 15); do
+            curl -fsS -o /dev/null --cacert "$ca" https://localhost:8443/ && break
+            sleep 1
+          done
+          [ "$(curl -fsS --cacert "$ca" https://localhost:8443/)" = pqgate-e2e ] || fail "the reloaded :8443 listener does not serve"
+          [ "$(curl -fsS --cacert "$ca" https://localhost/)" = pqgate-e2e ] || fail ":443 stopped serving after a good reload"
+          [ "$(systemctl show -p MainPID --value pqgate)" = "$pid" ] || fail "pqgate restarted instead of reloading"
+
+      - name: Stop cleanly
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          since=$(date '+%Y-%m-%d %H:%M:%S')
+          start=$SECONDS
+          sudo systemctl stop pqgate
+          took=$((SECONDS - start))
+          state=$(systemctl show -p ActiveState --value pqgate)
+          result=$(systemctl show -p Result --value pqgate)
+          [ "$state" = inactive ] && [ "$result" = success ] || fail "after stop: ActiveState=$state Result=$result"
+          [ "$took" -lt 35 ] || fail "stop took ${took}s"
+          ! sudo journalctl -u pqgate --since "$since" --no-pager | grep -E 'Killing|timed out|Failed with result' ||
+            fail "pqgate did not stop cleanly"
+          ! curl -s -o /dev/null http://127.0.0.1:9090/healthz || fail "the admin listener is still up after stop"
+
+      - name: systemd-analyze security
+        run: systemd-analyze security --no-pager pqgate.service
+
+      - name: Purge
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          sudo apt-get purge -y pqgate
+          ! dpkg -s pqgate > /dev/null 2>&1 || fail "pqgate is still installed"
+          for f in /usr/bin/pqgate /usr/lib/systemd/system/pqgate.service /etc/pqgate/pqgate.yaml /var/log/pqgate; do
+            [ ! -e "$f" ] || fail "$f is still there after purge"
+          done
+          ! systemctl cat pqgate.service > /dev/null 2>&1 || fail "systemd still knows pqgate.service"
+
+      - name: Logs
+        if: failure()
+        run: |
+          sudo journalctl -u pqgate --no-pager -n 300 || true
+          sudo cat /etc/pqgate/pqgate.yaml || true
+          cat "$RUNNER_TEMP/http.log" || true
+
+  rpm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build the binary and the rpm
+        run: |
+          version=$(sed -n 's/^const version = "\(.*\)"$/\1/p' main.go)
+          [ -n "$version" ] || { echo '::error::no const version = "..." in main.go'; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          mkdir -p dist
+          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o dist/pqgate-linux-amd64 .
+          GOBIN=$RUNNER_TEMP/bin go install "github.com/goreleaser/nfpm/v2/cmd/nfpm@$NFPM_VERSION"
+          VERSION=$version ARCH=amd64 "$RUNNER_TEMP/bin/nfpm" pkg \
+            --config packaging/nfpm.yaml --packager rpm --target dist/
+      - name: Install and remove on Rocky Linux 9
+        run: |
+          docker run --rm -e VERSION -v "$PWD/dist:/dist:ro" rockylinux:9 bash -euo pipefail -c '
+            fail() { echo "::error::$*"; exit 1; }
+            dnf install -y /dist/pqgate*.rpm
+            [[ "$(pqgate version)" == "pqgate $VERSION go"*" fips140=false" ]] || fail "pqgate version printed $(pqgate version)"
+            id pqgate
+            test -f /usr/lib/systemd/system/pqgate.service || fail "no systemd unit"
+            test -f /etc/pqgate/pqgate.yaml || fail "no default config"
+            [ "$(stat -c "%U:%G %a" /etc/pqgate/pqgate.yaml)" = "root:pqgate 640" ] || fail "config permissions are wrong"
+            [ "$(stat -c "%U:%G %a" /var/log/pqgate)" = "pqgate:pqgate 750" ] || fail "log directory permissions are wrong"
+            dnf remove -y pqgate
+            test ! -e /usr/bin/pqgate || fail "/usr/bin/pqgate is still there after removal"
+          '
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Build
+        run: |
+          New-Item -ItemType Directory -Force C:\pqgate\logs, C:\pqgate\www | Out-Null
+          go build -trimpath -o C:\pqgate\pqgate.exe .
+          if ($LASTEXITCODE) { throw "go build failed" }
+
+      - name: Certificates
+        shell: bash
+        env:
+          MSYS_NO_PATHCONV: "1" # keep -subj /CN=... as it is
+        run: bash .github/scripts/e2e-certs.sh /c/pqgate
+
+      - name: Configure a listener in front of a legacy app
+        run: |
+          Set-Content C:\pqgate\www\index.html pqgate-e2e
+          Start-Process python -ArgumentList '-m', 'http.server', '8080', '--bind', '127.0.0.1', '--directory', 'C:\pqgate\www' -WindowStyle Hidden
+          @'
+          log:
+            file: 'C:\pqgate\logs\pqgate.log'
+          listeners:
+            - name: web
+              listen: 127.0.0.1:8443
+              tls:
+                certificates:
+                  - cert: 'C:\pqgate\server.pem'
+                    key: 'C:\pqgate\server.key'
+              routes:
+                - to: ["http://127.0.0.1:8080"]
+          '@ | Set-Content C:\pqgate\pqgate.yaml
+          C:\pqgate\pqgate.exe check -config C:\pqgate\pqgate.yaml
+          if ($LASTEXITCODE) { throw "pqgate check failed" }
+
+      - name: Install the service
+        run: |
+          C:\pqgate\pqgate.exe service install -config C:\pqgate\pqgate.yaml
+          if ($LASTEXITCODE) { throw "pqgate service install failed" }
+          $s = Get-CimInstance Win32_Service -Filter "Name='pqgate'"
+          if (-not $s) { throw "no pqgate service after install" }
+          if ($s.StartMode -ne 'Auto') { throw "start mode is $($s.StartMode), want Auto" }
+          if ($s.PathName -notlike '*pqgate.exe*run -config C:\pqgate\pqgate.yaml') { throw "service command line is $($s.PathName)" }
+          $failure = sc.exe qfailure pqgate | Out-String
+          $failure
+          if ([regex]::Matches($failure, 'RESTART -- Delay = 5000').Count -ne 3) { throw "recovery is not three restarts after 5s" }
+          if ($failure -notmatch 'RESET_PERIOD.*: 86400') { throw "recovery does not reset after 24h" }
+          if ((sc.exe qfailureflag pqgate | Out-String) -notmatch 'TRUE') { throw "recovery does not cover non-crash failures" }
+          C:\pqgate\pqgate.exe service install -config C:\pqgate\pqgate.yaml
+          if ($LASTEXITCODE -eq 0) { throw "a second install succeeded; it should fail because the service exists" }
+          exit 0
+
+      - name: Start, serve, reload, restart and stop
+        run: |
+          function Wait-Port($port) {
+            for ($i = 0; $i -lt 30; $i++) {
+              try { [Net.Sockets.TcpClient]::new('127.0.0.1', $port).Close(); return } catch { Start-Sleep 1 }
+            }
+            throw "nothing listening on 127.0.0.1:$port after 30s"
+          }
+          function Assert-Serves($port) {
+            $body = curl.exe -fsS --ssl-no-revoke --resolve "localhost:${port}:127.0.0.1" --cacert C:\pqgate\ca.pem "https://localhost:$port/"
+            if ($LASTEXITCODE -or "$body".Trim() -ne 'pqgate-e2e') { throw "got '$body' through pqgate on :$port (curl exit $LASTEXITCODE)" }
+          }
+
+          Start-Service pqgate
+          Wait-Port 8443
+          Assert-Serves 8443
+
+          $log = 'C:\pqgate\logs\pqgate.log'
+          for ($i = 0; -not ((Get-Content $log -Raw -ErrorAction SilentlyContinue) -like '*"msg":"tls"*'); $i++) {
+            if ($i -ge 10) { Get-Content $log -ErrorAction SilentlyContinue; throw "no `"msg`":`"tls`" line in $log" }
+            Start-Sleep 1
+          }
+
+          # The service control manager's ParamChange reloads the config.
+          (Get-Content C:\pqgate\pqgate.yaml -Raw) + @'
+            - name: web2
+              listen: 127.0.0.1:8444
+              tls:
+                certificates:
+                  - cert: 'C:\pqgate\server.pem'
+                    key: 'C:\pqgate\server.key'
+              routes:
+                - to: ["http://127.0.0.1:8080"]
+          '@ | Set-Content C:\pqgate\pqgate.yaml
+          sc.exe control pqgate paramchange
+          if ($LASTEXITCODE) { throw "sc.exe control pqgate paramchange failed" }
+          Wait-Port 8444
+          Assert-Serves 8444
+
+          Restart-Service pqgate
+          if ((Get-Service pqgate).Status -ne 'Running') { throw "pqgate is not running after Restart-Service" }
+          Wait-Port 8443
+          Assert-Serves 8443
+
+          Stop-Service pqgate
+          $s = Get-CimInstance Win32_Service -Filter "Name='pqgate'"
+          if ($s.State -ne 'Stopped') { throw "pqgate is $($s.State) after Stop-Service" }
+          if ($s.ExitCode -ne 0) { throw "pqgate stopped with exit code $($s.ExitCode), service-specific $($s.ServiceSpecificExitCode)" }
+          $open = $true
+          try { [Net.Sockets.TcpClient]::new('127.0.0.1', 8443).Close() } catch { $open = $false }
+          if ($open) { throw "127.0.0.1:8443 still accepts connections after Stop-Service" }
+
+      - name: Uninstall the service
+        run: |
+          C:\pqgate\pqgate.exe service uninstall
+          if ($LASTEXITCODE) { throw "pqgate service uninstall failed" }
+
+      - name: The service is gone
+        run: |
+          if (Get-Service pqgate -ErrorAction SilentlyContinue) { throw "service pqgate still exists after uninstall" }
+
+      - name: Logs
+        if: failure()
+        run: |
+          Get-Content C:\pqgate\logs\pqgate.log -ErrorAction SilentlyContinue
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'pqgate' } -MaxEvents 20 -ErrorAction SilentlyContinue | Format-List TimeCreated, Message
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the image
+        run: docker build -t pqgate:e2e .
+      - name: Serve through the container
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          d=$RUNNER_TEMP/pqgate
+          .github/scripts/e2e-certs.sh "$d"
+          chmod 0644 "$d/server.key" # the image runs as uid 65532
+          mkdir -p "$RUNNER_TEMP/www"
+          echo pqgate-e2e > "$RUNNER_TEMP/www/index.html"
+          nohup python3 -m http.server 8080 --bind 127.0.0.1 --directory "$RUNNER_TEMP/www" > "$RUNNER_TEMP/http.log" 2>&1 &
+          cat > "$d/pqgate.yaml" <<'EOF'
+          listeners:
+            - name: web
+              listen: ":8443"
+              tls:
+                certificates:
+                  - cert: /etc/pqgate/server.pem
+                    key: /etc/pqgate/server.key
+              routes:
+                - to: ["http://127.0.0.1:8080"]
+          EOF
+          docker run -d --name pqgate --network host -v "$d:/etc/pqgate:ro" pqgate:e2e
+          for _ in $(seq 30); do
+            curl -fsS -o /dev/null --cacert "$d/ca.pem" https://localhost:8443/ && break
+            sleep 1
+          done
+          body=$(curl -fsS --cacert "$d/ca.pem" https://localhost:8443/) || fail "curl through the container failed"
+          [ "$body" = pqgate-e2e ] || fail "got '$body' through the container, want pqgate-e2e"
+          logs=$(docker logs pqgate 2>&1)
+          grep -q '"msg":"tls"' <<< "$logs" || { echo "$logs"; fail 'no "msg":"tls" line in the container log'; }
+      - name: Stop the container
+        run: |
+          docker stop pqgate
+          code=$(docker inspect -f '{{.State.ExitCode}}' pqgate)
+          [ "$code" = 0 ] || { echo "::error::pqgate exited with $code on SIGTERM"; exit 1; }
+      - name: Container log
+        if: failure()
+        run: docker logs pqgate || true

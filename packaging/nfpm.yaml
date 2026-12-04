@@ -1,0 +1,50 @@
+# Run from the repository root with VERSION (no leading v) and ARCH (amd64 or arm64) set,
+# after building dist/pqgate-linux-$ARCH.
+name: pqgate
+version: ${VERSION}
+arch: ${ARCH}
+platform: linux
+section: net
+priority: optional
+maintainer: Hopline <contact@hopline.co>
+vendor: Hopline
+homepage: https://github.com/Hopline-AI/pqgate
+description: |
+  Post-quantum TLS gateway
+  pqgate adds post-quantum TLS to software that can't be upgraded. It runs in
+  front of an old service to accept post-quantum connections, or next to an
+  old client so its outgoing calls use post-quantum key exchange.
+
+contents:
+  - src: dist/pqgate-linux-${ARCH}
+    dst: /usr/bin/pqgate
+    expand: true
+    file_info:
+      mode: 0755
+  - src: packaging/pqgate.service
+    dst: /usr/lib/systemd/system/pqgate.service
+    file_info:
+      mode: 0644
+  - dst: /etc/pqgate
+    type: dir
+    file_info:
+      mode: 0750
+  - src: packaging/pqgate.yaml
+    dst: /etc/pqgate/pqgate.yaml
+    type: config|noreplace
+    file_info:
+      mode: 0640
+  - dst: /var/log/pqgate
+    type: dir
+    file_info:
+      mode: 0750
+
+scripts:
+  postinstall: packaging/scripts/postinstall.sh
+  preremove: packaging/scripts/preremove.sh
+  postremove: packaging/scripts/postremove.sh
+
+rpm:
+  requires:
+    post:
+      - shadow-utils # useradd and groupadd
